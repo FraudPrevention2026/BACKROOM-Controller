@@ -1,0 +1,739 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Backrooms CoreS3 Web Controller</title>
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <style>
+    * {
+      box-sizing: border-box;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #000;
+      color: #fff;
+      font-family: "Courier New", Consolas, monospace;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+    #status-bar {
+      position: fixed;
+      top: 6px;
+      left: 50%;
+      transform: translateX(-50%);
+      font-size: 11px;
+      padding: 3px 10px;
+      border-radius: 12px;
+      background: rgba(30, 30, 30, 0.85);
+      color: #ff6b6b;
+      z-index: 10;
+      pointer-events: none;
+    }
+    #status-bar.connected {
+      color: #51cf66;
+    }
+    canvas#screen {
+      width: min(100vw, calc(100vh * 4 / 3));
+      height: min(100vh, calc(100vw * 3 / 4));
+      background: #000;
+      display: block;
+      image-rendering: pixelated;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div id="status-bar">PCに接続中...</div>
+  <canvas id="screen" width="320" height="240"></canvas>
+
+  <script>
+    // =========================================================================
+    // CoreS3 状態・定数（320x240 仮想スクリーン完全再現）
+    // =========================================================================
+    const canvas = document.getElementById("screen");
+    const ctx = canvas.getContext("2d");
+    const statusBar = document.getElementById("status-bar");
+
+    // 画面の状態定義
+    // 0: Start (START/LEVEL), 1: Play, 2: Clear (TITLE/NEXT), 3: Dead (TITLE/RESET), 4: Load
+    let uiState = 0;
+
+    // 2択メニュー用 大型ボタン座標
+    const BIG_LEFT  = { x: 25,  y: 75, w: 125, h: 120 };
+    const BIG_RIGHT = { x: 170, y: 75, w: 125, h: 120 };
+
+    // スライド移動 ＆ 中央ESC判定
+    let touchOriginX = -1;
+    let touchOriginY = -1;
+    let hasDragged = false;
+    const SLIDE_DEADZONE = 14;
+    const MAX_FOLLOW_RADIUS = 32;
+    const ESC_TOUCH_RADIUS = 80;
+    const PAD_CX = 160;
+    const PAD_CY = 128;
+
+    let lastSendTime = 0;
+    const SEND_INTERVAL = 30;
+    let lastLevelTouchTime = 0;
+    let isPointerDown = false;
+    let activePointerId = null;
+    let isEscLit = false;
+
+    // バッテリー＆HP表示
+    let batteryPercent = 100;
+    let currentHp = 5;
+    let maxHp = 5;
+
+    // 心音フィードバック
+    let enemyDistance = 100;
+    let lastHeartbeatTime = 0;
+    let heartbeatStep = 0;
+
+    // ゴール付近の風切り音
+    let lastWindTime = 0;
+    let windStep = 0;
+
+    // 状態演出（外枠・SE・危険ロード）
+    let isChased = false;
+    let loadMode = 0; // 0: 暗転, 1: 通常ロード, 2: 危険ロード
+    let loadStartTime = 0;
+    let lastLoadGlitchTime = 0;
+    let recoverEffectUntil = 0;
+    let currentBorderColor = "#000000";
+
+    // 色定義（RGB565相当）
+    const C_BLACK     = "#000000";
+    const C_WHITE     = "#FFFFFF";
+    const C_RED       = "#FF0000";
+    const C_GREEN     = "#00FF00";
+    const C_BLUE      = "#0000FF";
+    const C_YELLOW    = "#FFFF00";
+    const C_CYAN      = "#00FFFF";
+    const C_LIGHTGREY = "#C0C0C0";
+    const C_DARKGREY  = "#555555";
+    const C_DIMRED1   = "#780000";
+    const C_DIMRED2   = "#B80000";
+    const C_DARKRED   = "#380000";
+    const C_FLASHRED  = "#500000";
+    const C_PAD_FILL  = "#202020";
+
+    // =========================================================================
+    // Web Audio API（M5.Speaker.tone 完全再現）
+    // =========================================================================
+    let audioCtx = null;
+    let masterGain = null;
+    let volume = 220 / 255;
+
+    function unlockAudio() {
+      if (!audioCtx) {
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        if (!AudioContextClass) return;
+        audioCtx = new AudioContextClass();
+        masterGain = audioCtx.createGain();
+        masterGain.gain.value = volume * 0.25;
+        masterGain.connect(audioCtx.destination);
+      }
+      if (audioCtx.state === "suspended") {
+        audioCtx.resume().catch(() => {});
+      }
+    }
+
+    function playTone(freq, durationMs) {
+      if (!audioCtx || audioCtx.state !== "running") return;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = "square";
+      osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+      gain.gain.setValueAtTime(volume * 0.22, audioCtx.currentTime);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      const now = audioCtx.currentTime;
+      osc.start(now);
+      osc.stop(now + durationMs / 1000);
+    }
+
+    function sleep(ms) {
+      return new Promise(resolve => setTimeout(resolve, ms));
+    }
+
+    async function playSpottedSE() {
+      for (let freq = 210; freq >= 110; freq -= 10) {
+        playTone(freq, 24);
+        await sleep(20);
+      }
+    }
+
+    async function playDamageFeedback() {
+      for (let i = 0; i < 3; i++) {
+        drawStatusBorder(C_RED, true);
+        if (i < 2) playTone(95 - i * 25, 55);
+        await sleep(55);
+        drawStatusBorder(C_DARKRED, true);
+        await sleep(45);
+      }
+      drawStatusBorder(isChased ? C_RED : C_BLACK, true);
+    }
+
+    async function playRecoverSE() {
+      playTone(140, 80);
+      await sleep(85);
+      playTone(220, 140);
+      await sleep(145);
+    }
+
+    async function playDangerFloorSE() {
+      for (let i = 0; i < 3; i++) {
+        drawStatusBorder(C_RED, true);
+        playTone(110, 120);
+        await sleep(130);
+        drawStatusBorder(C_DARKRED, true);
+        playTone(80, 140);
+        await sleep(150);
+      }
+      drawStatusBorder(isChased ? C_RED : C_BLACK, true);
+    }
+
+    // =========================================================================
+    // 描画関数（CoreS3 M5.Display 320x240 再現）
+    // =========================================================================
+    function clearScreen(color = C_BLACK) {
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 0, 320, 240);
+    }
+
+    function drawStatusBorder(color, forceRedraw = false) {
+      if (uiState !== 1 && uiState !== 4) return;
+      if (!forceRedraw && currentBorderColor === color) return;
+      currentBorderColor = color;
+      const t = 10;
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 0, 320, t);
+      ctx.fillRect(0, 240 - t, 320, t);
+      ctx.fillRect(0, t, t, 240 - t * 2);
+      ctx.fillRect(320 - t, t, t, 240 - t * 2);
+    }
+
+    function drawText(text, x, y, color, size = 2) {
+      ctx.fillStyle = color;
+      ctx.font = `bold ${size * 8}px "Courier New", Consolas, monospace`;
+      ctx.textBaseline = "top";
+      ctx.fillText(text, x, y);
+    }
+
+    function drawButton(btn, bgColor, textColor, label, textSize = 3) {
+      ctx.fillStyle = bgColor;
+      ctx.fillRect(btn.x, btn.y, btn.w, btn.h);
+      ctx.strokeStyle = C_WHITE;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(btn.x + 0.5, btn.y + 0.5, btn.w - 1, btn.h - 1);
+
+      ctx.fillStyle = textColor;
+      ctx.font = `bold ${textSize * 8}px "Courier New", Consolas, monospace`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, btn.x + btn.w / 2, btn.y + btn.h / 2);
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+    }
+
+    function drawBatteryBar() {
+      if (uiState !== 1) return;
+      const barX = 48, barY = 16, barW = 140, barH = 14;
+
+      ctx.fillStyle = C_BLACK;
+      ctx.fillRect(14, 14, 180, 18);
+
+      drawText("BAT", 18, 17, C_LIGHTGREY, 1);
+
+      const clamped = Math.max(0, Math.min(100, batteryPercent));
+      const fillW = Math.floor((barW * clamped) / 100);
+
+      ctx.fillStyle = C_WHITE;
+      ctx.fillRect(barX, barY, barW, barH);
+
+      let fillColor = C_GREEN;
+      if (clamped <= 25) fillColor = C_RED;
+      else if (clamped <= 50) fillColor = C_YELLOW;
+
+      if (fillW > 0) {
+        ctx.fillStyle = fillColor;
+        ctx.fillRect(barX, barY, fillW, barH);
+      }
+
+      ctx.strokeStyle = C_LIGHTGREY;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(barX - 0.5, barY - 0.5, barW + 1, barH + 1);
+    }
+
+    function drawHPBar() {
+      if (uiState !== 1) return;
+      ctx.fillStyle = C_BLACK;
+      ctx.fillRect(198, 14, 112, 18);
+
+      drawText("HP", 202, 17, C_LIGHTGREY, 1);
+
+      const total = Math.max(1, Math.min(5, maxHp));
+      const startX = 222, y = 16, boxW = 13, boxH = 14, gap = 4;
+
+      for (let i = 0; i < total; i++) {
+        const x = startX + i * (boxW + gap);
+        ctx.fillStyle = i < currentHp ? C_RED : C_WHITE;
+        ctx.fillRect(x, y, boxW, boxH);
+        ctx.strokeStyle = C_LIGHTGREY;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x - 0.5, y - 0.5, boxW + 1, boxH + 1);
+      }
+    }
+
+    function drawTriangle(x1, y1, x2, y2, x3, y3, color) {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.lineTo(x3, y3);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    function drawPlayPadGuide(escActive) {
+      if (uiState !== 1) return;
+
+      ctx.fillStyle = C_BLACK;
+      ctx.fillRect(10, 10, 300, 220);
+
+      drawBatteryBar();
+      drawHPBar();
+
+      const cx = PAD_CX, cy = PAD_CY;
+      const ringColor = escActive ? C_BLUE : C_DARKGREY;
+      ctx.strokeStyle = ringColor;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 66, 0, Math.PI * 2);
+      ctx.stroke();
+
+      const arrowColor = escActive ? C_CYAN : C_LIGHTGREY;
+      drawTriangle(cx, cy - 56, cx - 8, cy - 42, cx + 8, cy - 42, arrowColor);
+      drawTriangle(cx, cy + 56, cx - 8, cy + 42, cx + 8, cy + 42, arrowColor);
+      drawTriangle(cx - 56, cy, cx - 42, cy - 8, cx - 42, cy + 8, arrowColor);
+      drawTriangle(cx + 56, cy, cx + 42, cy - 8, cx + 42, cy + 8, arrowColor);
+
+      ctx.fillStyle = escActive ? C_BLUE : C_PAD_FILL;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 30, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = escActive ? C_WHITE : C_LIGHTGREY;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 30, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.fillStyle = escActive ? C_WHITE : C_LIGHTGREY;
+      ctx.font = `bold 16px "Courier New", Consolas, monospace`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("ESC", cx, cy);
+
+      if (escActive) {
+        ctx.fillStyle = C_CYAN;
+        ctx.font = `bold 15px "Courier New", Consolas, monospace`;
+        ctx.fillText("TAP CENTER ESC", cx, 212);
+      } else {
+        ctx.fillStyle = C_LIGHTGREY;
+        ctx.font = `bold 15px "Courier New", Consolas, monospace`;
+        ctx.fillText("SLIDE: MOVE", cx, 212);
+      }
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+    }
+
+    function drawDangerLoadingFrame(offsetX, offsetY, mainColor) {
+      ctx.fillStyle = C_BLACK;
+      ctx.fillRect(10, 10, 300, 220);
+
+      ctx.textAlign = "center";
+      drawText("!! DANGER ZONE !!", 160 + offsetX, 90 + offsetY, mainColor, 3);
+      drawText("SIGNAL CORRUPTED...", 160 - offsetX / 2, 138 + offsetY, C_RED, 2);
+      ctx.textAlign = "left";
+    }
+
+    function drawUI() {
+      clearScreen(C_BLACK);
+      currentBorderColor = C_BLACK;
+
+      if (uiState === 0) {
+        ctx.textAlign = "center";
+        drawText("BACKROOMS ESCAPE", 160, 25, C_YELLOW, 2);
+        ctx.textAlign = "left";
+        drawButton(BIG_LEFT,  C_GREEN,  C_BLACK, "START", 3);
+        drawButton(BIG_RIGHT, C_YELLOW, C_BLACK, "LEVEL", 3);
+      }
+      else if (uiState === 1) {
+        drawPlayPadGuide(isEscLit);
+        if (recoverEffectUntil > performance.now()) {
+          drawStatusBorder(C_CYAN, true);
+        } else if (isChased) {
+          drawStatusBorder(C_RED, true);
+        }
+      }
+      else if (uiState === 2) {
+        ctx.textAlign = "center";
+        drawText("STAGE CLEAR!", 160, 22, C_CYAN, 3);
+        ctx.textAlign = "left";
+        drawButton(BIG_LEFT,  C_GREEN, C_BLACK, "TITLE", 3);
+        drawButton(BIG_RIGHT, C_CYAN,  C_BLACK, "NEXT",  3);
+      }
+      else if (uiState === 3) {
+        ctx.textAlign = "center";
+        drawText("GAME OVER", 160, 22, C_RED, 3);
+        ctx.textAlign = "left";
+        drawButton(BIG_LEFT,  C_GREEN, C_BLACK, "TITLE", 3);
+        drawButton(BIG_RIGHT, C_RED,   C_WHITE, "RESET", 3);
+      }
+      else if (uiState === 4) {
+        if (loadMode === 2) {
+          drawStatusBorder(C_RED, true);
+          drawDangerLoadingFrame(0, 0, C_RED);
+        } else if (loadMode === 1) {
+          ctx.textAlign = "center";
+          drawText("NOW LOADING...", 160, 95, C_YELLOW, 3);
+          drawText("PLEASE WAIT", 160, 140, C_LIGHTGREY, 2);
+          ctx.textAlign = "left";
+        }
+      }
+    }
+
+    // =========================================================================
+    // 通信（PeerJS: QRコードの ?room=XXXX でPC側と直接接続）
+    // =========================================================================
+    const params = new URLSearchParams(window.location.search);
+    const targetRoomId = params.get("room");
+    let conn = null;
+
+    function sendCommand(cmd) {
+      if (conn && conn.open) {
+        conn.send(cmd);
+      }
+    }
+
+    if (targetRoomId) {
+      const peer = new Peer();
+      peer.on("open", () => {
+        conn = peer.connect(targetRoomId);
+        conn.on("open", () => {
+          statusBar.textContent = "接続完了";
+          statusBar.classList.add("connected");
+        });
+        conn.on("data", (data) => {
+          if (typeof data === "string") {
+            data.split(/\r?\n/).forEach(line => processSerialCommand(line));
+          }
+        });
+        conn.on("close", () => {
+          statusBar.textContent = "切断されました";
+          statusBar.classList.remove("connected");
+        });
+      });
+      peer.on("error", (err) => {
+        statusBar.textContent = "接続エラー: " + err.type;
+      });
+    } else {
+      statusBar.textContent = "単体プレビューモード（?room=未指定）";
+    }
+
+    // =========================================================================
+    // シリアル受信コマンド処理（CoreS3 processSerialCommand 完全再現）
+    // =========================================================================
+    async function processSerialCommand(raw) {
+      const input = raw.trim();
+      if (!input) return;
+
+      if (input === "G") {
+        if (!isEscLit) {
+          isEscLit = true;
+          windStep = 0;
+          lastWindTime = 0;
+          drawPlayPadGuide(true);
+        }
+      }
+      else if (input === "g") {
+        if (isEscLit) {
+          isEscLit = false;
+          windStep = 0;
+          drawPlayPadGuide(false);
+        }
+      }
+      else if (input.startsWith("BAT:")) {
+        const newBat = Math.max(0, Math.min(100, parseInt(input.slice(4), 10) || 0));
+        if (newBat !== batteryPercent) {
+          batteryPercent = newBat;
+          drawBatteryBar();
+        }
+      }
+      else if (input.startsWith("HP:")) {
+        const parts = input.slice(3).split(",");
+        if (parts.length === 2) {
+          currentHp = Math.max(0, Math.min(5, parseInt(parts[0], 10) || 0));
+          maxHp = Math.max(1, Math.min(5, parseInt(parts[1], 10) || 1));
+          drawHPBar();
+        }
+      }
+      else if (input === "CHASE_ON") {
+        if (!isChased) {
+          isChased = true;
+          recoverEffectUntil = 0;
+          playSpottedSE();
+          drawStatusBorder(C_RED);
+        }
+      }
+      else if (input === "CHASE_OFF") {
+        isChased = false;
+        if (performance.now() >= recoverEffectUntil) {
+          drawStatusBorder(C_BLACK);
+        }
+      }
+      else if (input === "RECOVER") {
+        isChased = false;
+        recoverEffectUntil = performance.now() + 1800;
+        drawStatusBorder(C_CYAN);
+        playRecoverSE();
+      }
+      else if (input === "DAMAGE") {
+        recoverEffectUntil = 0;
+        playDamageFeedback();
+      }
+      else if (input.startsWith("DIST:")) {
+        enemyDistance = parseInt(input.slice(5), 10);
+        if (isNaN(enemyDistance)) enemyDistance = 100;
+      }
+      else if (input.startsWith("VOL:")) {
+        const vol = Math.max(0, Math.min(255, parseInt(input.slice(4), 10) || 0));
+        volume = vol / 255;
+        if (uiState === 0) playTone(185, 70);
+      }
+      else if (input.includes("STATE_TITLE")) {
+        uiState = 0; enemyDistance = 100; isEscLit = false; isChased = false; loadMode = 0; recoverEffectUntil = 0;
+        drawUI();
+      }
+      else if (input.includes("STATE_PLAY")) {
+        uiState = 1; enemyDistance = 100; isEscLit = false; isChased = false; loadMode = 0; recoverEffectUntil = 0;
+        drawUI();
+      }
+      else if (input.includes("STATE_CLEAR_UI")) {
+        uiState = 2; loadMode = 0; drawUI();
+      }
+      else if (input.includes("STATE_CLEAR")) {
+        uiState = 4; enemyDistance = 100; isEscLit = false; isChased = false; loadMode = 0; recoverEffectUntil = 0;
+        clearScreen(C_WHITE);
+        await sleep(1000);
+        playTone(880, 120);
+        await sleep(140);
+        playTone(1175, 250);
+        clearScreen(C_BLACK);
+      }
+      else if (input.includes("STATE_DEAD_UI")) {
+        uiState = 3; loadMode = 0; drawUI();
+      }
+      else if (input.includes("STATE_DEAD")) {
+        uiState = 4; enemyDistance = 100; isEscLit = false; isChased = false; loadMode = 0; recoverEffectUntil = 0;
+        clearScreen(C_BLACK);
+        await sleep(1000);
+        playTone(440, 800);
+      }
+      else if (input.includes("STATE_LOAD_DANGER")) {
+        uiState = 4; enemyDistance = 100; isEscLit = false; isChased = false; loadMode = 2;
+        loadStartTime = performance.now(); lastLoadGlitchTime = performance.now(); recoverEffectUntil = 0;
+        drawUI();
+      }
+      else if (input.includes("STATE_LOAD")) {
+        uiState = 4; enemyDistance = 100; isEscLit = false; isChased = false; loadMode = 1;
+        loadStartTime = performance.now(); recoverEffectUntil = 0;
+        drawUI();
+      }
+      else if (input.includes("DANGER_FLOOR")) {
+        playDangerFloorSE();
+      }
+    }
+
+    // =========================================================================
+    // 毎フレーム更新ループ（危険ロード演出・心音・風切り音・回復枠解除）
+    // =========================================================================
+    function tick() {
+      const now = performance.now();
+
+      if (uiState === 1 && recoverEffectUntil > 0 && now >= recoverEffectUntil) {
+        recoverEffectUntil = 0;
+        drawStatusBorder(isChased ? C_RED : C_BLACK);
+      }
+
+      // 危険ロードのグリッチ演出
+      if (uiState === 4 && loadMode === 2 && now - lastLoadGlitchTime >= 60) {
+        lastLoadGlitchTime = now;
+        const elapsed = now - loadStartTime;
+        if (Math.random() < 0.25) {
+          const ox = Math.floor(Math.random() * 17) - 8;
+          const oy = Math.floor(Math.random() * 7) - 3;
+          drawDangerLoadingFrame(ox, oy, Math.random() < 0.5 ? C_DIMRED1 : C_DIMRED2);
+        } else {
+          drawDangerLoadingFrame(0, 0, C_RED);
+        }
+        if (elapsed > 1200 && elapsed < 1450) {
+          drawStatusBorder(Math.random() < 0.4 ? C_FLASHRED : C_RED, true);
+        } else {
+          drawStatusBorder(C_RED, true);
+        }
+      }
+
+      // 心音フィードバック
+      if (uiState === 1 && (isChased || enemyDistance < 100)) {
+        const clampedDist = Math.max(0, Math.min(99, enemyDistance));
+        let beatCycle = 300 + (clampedDist / 99) * 1000;
+        if (isChased && beatCycle > 320) beatCycle = 320;
+
+        if (heartbeatStep === 0 && now - lastHeartbeatTime >= beatCycle) {
+          playTone(185, 90);
+          lastHeartbeatTime = now;
+          heartbeatStep = 1;
+        } else if (heartbeatStep === 1 && now - lastHeartbeatTime >= 155) {
+          playTone(250, 110);
+          heartbeatStep = 0;
+        }
+      } else {
+        heartbeatStep = 0;
+      }
+
+      // ゴール付近の風切り音
+      if (uiState === 1 && isEscLit && !isChased && enemyDistance >= 40) {
+        if (windStep === 0 && now - lastWindTime >= 1100) {
+          playTone(310, 85);
+          lastWindTime = now;
+          windStep = 1;
+        } else if (windStep === 1 && now - lastWindTime >= 90) {
+          playTone(440, 110);
+          lastWindTime = now;
+          windStep = 2;
+        } else if (windStep === 2 && now - lastWindTime >= 115) {
+          playTone(270, 130);
+          lastWindTime = now;
+          windStep = 0;
+        }
+      } else {
+        windStep = 0;
+      }
+
+      requestAnimationFrame(tick);
+    }
+
+    // =========================================================================
+    // タッチ・マウス操作（CoreS3 loop() のタッチ処理完全再現）
+    // =========================================================================
+    function getVirtualPos(e) {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: Math.round(((e.clientX - rect.left) / rect.width) * 320),
+        y: Math.round(((e.clientY - rect.top) / rect.height) * 240)
+      };
+    }
+
+    canvas.addEventListener("pointerdown", (e) => {
+      unlockAudio();
+      if (uiState === 4) return;
+      if (activePointerId !== null) return;
+
+      activePointerId = e.pointerId;
+      canvas.setPointerCapture(e.pointerId);
+      isPointerDown = true;
+
+      const { x, y } = getVirtualPos(e);
+      const now = performance.now();
+
+      if (uiState === 0) {
+        if (x < 160) {
+          sendCommand("BTN_START");
+          uiState = 4; loadMode = 0;
+          clearScreen(C_BLACK);
+        } else if (now - lastLevelTouchTime >= 300) {
+          lastLevelTouchTime = now;
+          sendCommand("L");
+        }
+      }
+      else if (uiState === 1) {
+        touchOriginX = x;
+        touchOriginY = y;
+        hasDragged = false;
+      }
+      else if (uiState === 2 || uiState === 3) {
+        if (x < 160) {
+          sendCommand("BTN_TITLE");
+          uiState = 4; loadMode = 0;
+          clearScreen(C_BLACK);
+        } else {
+          sendCommand(uiState === 2 ? "BTN_NEXT" : "BTN_RESET");
+          uiState = 4; loadMode = 0;
+          clearScreen(C_BLACK);
+        }
+      }
+    });
+
+    canvas.addEventListener("pointermove", (e) => {
+      if (!isPointerDown || e.pointerId !== activePointerId || uiState !== 1) return;
+
+      const { x, y } = getVirtualPos(e);
+      const dx = x - touchOriginX;
+      const dy = y - touchOriginY;
+
+      if (Math.abs(dx) >= SLIDE_DEADZONE || Math.abs(dy) >= SLIDE_DEADZONE) {
+        hasDragged = true;
+        const currentCmd = (Math.abs(dx) > Math.abs(dy))
+          ? (dx > 0 ? "MOVE_RIGHT" : "MOVE_LEFT")
+          : (dy > 0 ? "MOVE_DOWN" : "MOVE_UP");
+
+        if (dx > MAX_FOLLOW_RADIUS)  touchOriginX = x - MAX_FOLLOW_RADIUS;
+        if (dx < -MAX_FOLLOW_RADIUS) touchOriginX = x + MAX_FOLLOW_RADIUS;
+        if (dy > MAX_FOLLOW_RADIUS)  touchOriginY = y - MAX_FOLLOW_RADIUS;
+        if (dy < -MAX_FOLLOW_RADIUS) touchOriginY = y + MAX_FOLLOW_RADIUS;
+
+        const now = performance.now();
+        if (now - lastSendTime >= SEND_INTERVAL) {
+          sendCommand(currentCmd);
+          lastSendTime = now;
+        }
+      }
+    });
+
+    function handlePointerUp(e) {
+      if (e.pointerId !== activePointerId) return;
+      if (isPointerDown) {
+        if (uiState === 1 && !hasDragged) {
+          const distSq = (touchOriginX - PAD_CX) ** 2 + (touchOriginY - PAD_CY) ** 2;
+          if (distSq <= ESC_TOUCH_RADIUS * ESC_TOUCH_RADIUS) {
+            sendCommand("ESCAPE_TOUCH");
+          }
+        }
+        sendCommand("RELEASE");
+        hasDragged = false;
+      }
+      isPointerDown = false;
+      activePointerId = null;
+    }
+
+    canvas.addEventListener("pointerup", handlePointerUp);
+    canvas.addEventListener("pointercancel", handlePointerUp);
+
+    // 初期描画＆ループ開始
+    drawUI();
+    requestAnimationFrame(tick);
+  </script>
+</body>
+</html>
