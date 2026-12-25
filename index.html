@@ -50,14 +50,36 @@
       image-rendering: pixelated;
       cursor: pointer;
     }
+    #rotate-warning {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.92);
+      color: #fff;
+      z-index: 100;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      font-size: 16px;
+      padding: 20px;
+      line-height: 1.6;
+    }
+    @media (orientation: portrait) {
+      #rotate-warning {
+        display: flex;
+      }
+    }
   </style>
 </head>
 <body>
+  <div id="rotate-warning">
+    スマホを横向きにして<br>プレイしてください
+  </div>
   <div id="status-bar">PCに接続中...</div>
   <canvas id="screen" width="320" height="240"></canvas>
   <button id="audio-test-btn" style="position:fixed;bottom:10px;right:10px;z-index:20;padding:8px 12px;font-size:12px;">
-  音テスト
-</button>
+    音テスト
+  </button>
 
   <script>
     // =========================================================================
@@ -662,7 +684,7 @@
     }
 
     // =========================================================================
-    // タッチ・マウス操作（CoreS3 loop() のタッチ処理完全再現）
+    // タッチ・マウス操作（画面全体 window で受け付け）
     // =========================================================================
     function getVirtualPos(e) {
       const rect = canvas.getBoundingClientRect();
@@ -672,13 +694,14 @@
       };
     }
 
-    canvas.addEventListener("pointerdown", (e) => {
+    window.addEventListener("pointerdown", (e) => {
+      if (e.target.tagName === "BUTTON") return; // 音テストボタンなどは無視
+
       unlockAudio();
       if (uiState === 4) return;
       if (activePointerId !== null) return;
 
       activePointerId = e.pointerId;
-      canvas.setPointerCapture(e.pointerId);
       isPointerDown = true;
 
       const { x, y } = getVirtualPos(e);
@@ -712,7 +735,7 @@
       }
     });
 
-    canvas.addEventListener("pointermove", (e) => {
+    window.addEventListener("pointermove", (e) => {
       if (!isPointerDown || e.pointerId !== activePointerId || uiState !== 1) return;
 
       const { x, y } = getVirtualPos(e);
@@ -754,17 +777,17 @@
       activePointerId = null;
     }
 
-    canvas.addEventListener("pointerup", handlePointerUp);
-    canvas.addEventListener("pointercancel", handlePointerUp);
+    window.addEventListener("pointerup", handlePointerUp);
+    window.addEventListener("pointercancel", handlePointerUp);
 
     // 初期描画＆ループ開始
     drawUI();
     document.getElementById("audio-test-btn").addEventListener("click", () => {
-  unlockAudio();
-  playTone(440, 300);
-  vibrate(100);
-  statusBar.textContent = "Audio: " + (audioCtx ? audioCtx.state : "none");
-});
+      unlockAudio();
+      playTone(440, 300);
+      vibrate(100);
+      statusBar.textContent = "Audio: " + (audioCtx ? audioCtx.state : "none");
+    });
 
     requestAnimationFrame(tick);
   </script>
