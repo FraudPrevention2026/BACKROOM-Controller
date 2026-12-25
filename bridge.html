@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <title>PC Bridge (Unity <-> Phone)</title>
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <style>
+    body { font-family: sans-serif; background: #111; color: #eee; text-align: center; padding: 24px; }
+    .box { max-width: 420px; margin: 0 auto; background: #1e1e1e; padding: 20px; border-radius: 12px; border: 1px solid #444; }
+    #qr { background: #fff; padding: 8px; border-radius: 8px; margin: 12px 0; }
+    .status { font-size: 14px; margin: 6px 0; }
+    .ok { color: #51cf66; }
+    .ng { color: #ff6b6b; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h2>Unity PC ブリッジ</h2>
+    <div id="unity-status" class="status ng">Unity: 待機中 (ws://127.0.0.1:8765)</div>
+    <div id="phone-status" class="status ng">スマホ: 待機中</div>
+    <img id="qr" width="180" height="180" alt="QR" />
+    <div id="url-text" style="font-size:11px; color:#aaa; word-break:break-all;"></div>
+  </div>
+
+  <script>
+    const unityStatus = document.getElementById("unity-status");
+    const phoneStatus = document.getElementById("phone-status");
+    const qrImg = document.getElementById("qr");
+    const urlText = document.getElementById("url-text");
+
+    // 同じGitHub Pagesフォルダ内の index.html をコントローラーURLにする
+    const controllerBaseUrl = new URL("index.html", window.location.href).href;
+    const roomId = "br-" + Math.floor(100000 + Math.random() * 900000);
+    const fullUrl = controllerBaseUrl + "?room=" + encodeURIComponent(roomId);
+
+    qrImg.src = "https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=" + encodeURIComponent(fullUrl);
+    urlText.textContent = fullUrl;
+
+    // 1. Unity（Windows版）とのローカルWebSocket接続
+    let ws = null;
+    function connectUnity() {
+      ws = new WebSocket("ws://127.0.0.1:8765");
+      ws.onopen = () => {
+        unityStatus.textContent = "Unity: 接続完了！";
+        unityStatus.className = "status ok";
+      };
+      ws.onmessage = (e) => {
+        // Unity → スマホへ転送
+        if (phoneConn && phoneConn.open) phoneConn.send(e.data);
+      };
+      ws.onclose = () => {
+        unityStatus.textContent = "Unity: 切断（再接続中...）";
+        unityStatus.className = "status ng";
+        setTimeout(connectUnity, 2000);
+      };
+    }
+    connectUnity();
+
+    // 2. スマホとの PeerJS 接続
+    let phoneConn = null;
+    const peer = new Peer(roomId);
+    peer.on("connection", (conn) => {
+      phoneConn = conn;
+      conn.on("open", () => {
+        phoneStatus.textContent = "スマホ: 接続完了！";
+        phoneStatus.className = "status ok";
+      });
+      conn.on("data", (data) => {
+        // スマホ → Unityへ転送
+        if (ws && ws.readyState === WebSocket.OPEN) ws.send(data);
+      });
+      conn.on("close", () => {
+        phoneStatus.textContent = "スマホ: 切断されました";
+        phoneStatus.className = "status ng";
+      });
+    });
+  </script>
+</body>
+</html>
