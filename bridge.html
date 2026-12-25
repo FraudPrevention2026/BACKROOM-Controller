@@ -16,7 +16,7 @@
 <body>
   <div class="box">
     <h2>Unity PC ブリッジ</h2>
-    <div id="unity-status" class="status ng">Unity: 待機中 (ws://127.0.0.1:8765)</div>
+    <div id="unity-status" class="status ng">Unity: 待機中 (ws://127.0.0.1:8766)</div>
     <div id="phone-status" class="status ng">スマホ: 待機中</div>
     <img id="qr" width="180" height="180" alt="QR" />
     <div id="url-text" style="font-size:11px; color:#aaa; word-break:break-all;"></div>
@@ -28,7 +28,7 @@
     const qrImg = document.getElementById("qr");
     const urlText = document.getElementById("url-text");
 
-    // 同じGitHub Pagesフォルダ内の index.html をコントローラーURLにする
+    // 同じフォルダ内の index.html をコントローラーURLにする
     const controllerBaseUrl = new URL("index.html", window.location.href).href;
     const roomId = "br-" + Math.floor(100000 + Math.random() * 900000);
     const fullUrl = controllerBaseUrl + "?room=" + encodeURIComponent(roomId);
@@ -39,19 +39,33 @@
     // 1. Unity（Windows版）とのローカルWebSocket接続
     let ws = null;
     function connectUnity() {
-      ws = new WebSocket("ws://127.0.0.1:8765");
+      try {
+        ws = new WebSocket("ws://127.0.0.1:8766");
+      } catch (e) {
+        console.error("WebSocket作成エラー:", e);
+        setTimeout(connectUnity, 2000);
+        return;
+      }
+
       ws.onopen = () => {
         unityStatus.textContent = "Unity: 接続完了！";
         unityStatus.className = "status ok";
       };
+
       ws.onmessage = (e) => {
         // Unity → スマホへ転送
         if (phoneConn && phoneConn.open) phoneConn.send(e.data);
       };
+
       ws.onclose = () => {
         unityStatus.textContent = "Unity: 切断（再接続中...）";
         unityStatus.className = "status ng";
         setTimeout(connectUnity, 2000);
+      };
+
+      ws.onerror = () => {
+        // エラー時も close が呼ばれるのでここではログのみ
+        console.warn("Unity WebSocket エラー");
       };
     }
     connectUnity();
