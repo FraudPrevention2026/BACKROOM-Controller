@@ -55,6 +55,9 @@
 <body>
   <div id="status-bar">PCに接続中...</div>
   <canvas id="screen" width="320" height="240"></canvas>
+  <button id="audio-test-btn" style="position:fixed;bottom:10px;right:10px;z-index:20;padding:8px 12px;font-size:12px;">
+  音テスト
+</button>
 
   <script>
     // =========================================================================
@@ -756,6 +759,13 @@
 
     // 初期描画＆ループ開始
     drawUI();
+    document.getElementById("audio-test-btn").addEventListener("click", () => {
+  unlockAudio();
+  playTone(440, 300);
+  vibrate(100);
+  statusBar.textContent = "Audio: " + (audioCtx ? audioCtx.state : "none");
+});
+
     requestAnimationFrame(tick);
   </script>
 </body>
